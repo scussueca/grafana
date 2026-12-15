@@ -8,6 +8,8 @@ import {
   getBackendSrv,
   getDataSourceInstance,
   getDataSourceInstanceList,
+  getDatasourceHealthUrl,
+  getDatasourceProxyUrl,
   getDefaultDataSourceInstanceListItem,
 } from '@grafana/runtime';
 import { FlagKeys, getFeatureFlagClient } from '@grafana/runtime/internal';
@@ -73,9 +75,11 @@ export async function resolveBackendInstance(uid: string): Promise<DataSourceWit
 }
 
 /**
- * GET through the classic datasource proxy, deadline-bounded, never toasts. Some datasource
- * backends (e.g. Tempo) serve their HTTP API only here, not on the resource router. An abort
- * also unsubscribes, so a request still queued in BackendSrv leaves the queue unsent.
+ * GET through the datasource HTTP proxy, deadline-bounded, never toasts. Some datasource
+ * backends (e.g. Tempo) serve their HTTP API only here, not on the resource router. The proxy
+ * route follows the datasource API rollout; the settings lookup shares the deadline, since it
+ * fetches on stacks that load datasource settings from the API server. An abort also
+ * unsubscribes, so a request still queued in BackendSrv leaves the queue unsent.
  */
 export async function probeProxyGet<T>(
   uid: string,
@@ -84,17 +88,18 @@ export async function probeProxyGet<T>(
   timeoutMs = PROBE_TIMEOUT_MS,
   signal?: AbortSignal
 ): Promise<T> {
-  const url = `/api/datasources/proxy/uid/${encodeURIComponent(uid)}/${path}`;
-  return withDeadline(timeoutMs, signal, (s) =>
-    lastValueFrom(
+  return withDeadline(timeoutMs, signal, async (s) => {
+    const url = await getDatasourceProxyUrl(uid, path);
+    // An abort during the lookup is caught by takeUntil, which errors before the request starts.
+    return lastValueFrom(
       getBackendSrv()
         .fetch<T>({ url, params, method: 'GET', showErrorAlert: false, abortSignal: s })
         .pipe(
           map((res) => res.data),
           takeUntil(abortNotifier(s))
         )
-    )
-  );
+    );
+  });
 }
 
 /**
@@ -223,8 +228,7 @@ const healthCache = new Map<string, TtlCachedPromise<boolean>>();
  * health check owns its cutoff, which cancels the request.
  */
 export function isDatasourceHealthy(uid: string): Promise<boolean> {
-  // /api/datasources/.../health is legacy-only; on a multi-tenant stack the probe query (which has its own
-  // deadline) decides on its own. The gate goes once this uses DataSourceWithBackend.callHealthCheck().
+  // The multi-tenant homepage skips the health probe: the probe query (which has its own deadline) decides on its own.
   if (getFeatureFlagClient().getBooleanValue(FlagKeys.GrafanaMultiTenantHomepage, false)) {
     return Promise.resolve(true);
   }
@@ -232,13 +236,12 @@ export function isDatasourceHealthy(uid: string): Promise<boolean> {
   if (!cache) {
     cache = createTtlCachedPromise(
       () =>
-        withDeadline(HEALTH_CHECK_TIMEOUT_MS, undefined, (signal) =>
-          getBackendSrv().get<{ status?: string }>(
-            `/api/datasources/uid/${encodeURIComponent(uid)}/health`,
-            undefined,
-            undefined,
-            { showErrorAlert: false, abortSignal: signal }
-          )
+        // The URL lookup can fetch datasource settings, so it shares the health check's cutoff.
+        withDeadline(HEALTH_CHECK_TIMEOUT_MS, undefined, async (signal) =>
+          getBackendSrv().get<{ status?: string }>(await getDatasourceHealthUrl(uid), undefined, undefined, {
+            showErrorAlert: false,
+            abortSignal: signal,
+          })
         )
           .then((res) => res?.status === 'OK')
           .catch(() => false),
