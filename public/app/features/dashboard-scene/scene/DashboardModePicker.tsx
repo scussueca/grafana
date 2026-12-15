@@ -40,13 +40,13 @@ export function DashboardModePicker({ dashboard }: { dashboard: DashboardScene }
     (!state.editable && mode === 'view') ||
     state.editPanel ||
     state.editview ||
-    state.viewPanel ||
     state.planning;
+  const showModePicker = !hidden && !state.viewPanel;
   useEffect(() => {
-    if (!hidden) {
+    if (showModePicker) {
       dashboard.trackModePickerShown();
     }
-  }, [dashboard, hidden]);
+  }, [dashboard, showModePicker]);
   if (hidden) {
     return null;
   }
@@ -104,28 +104,30 @@ export function DashboardModePicker({ dashboard }: { dashboard: DashboardScene }
 
   return (
     <>
-      <Dropdown
-        placement="bottom-end"
-        onVisibleChange={(visible) => {
-          setIsMenuOpen(visible);
-          if (visible) {
-            dashboard.trackModePickerOpened();
-          }
-        }}
-        overlay={menu}
-      >
-        <ToolbarButton
-          variant="canvas"
-          icon={current.icon}
-          isOpen={isMenuOpen}
-          aria-label={t('dashboard.modes.current', 'Dashboard mode: {{mode}}', { mode: current.label })}
-          aria-haspopup="menu"
-          data-testid={selectors.components.NavToolbar.editDashboard.modePickerButton}
-          disabled={editBlockedOnMobile}
+      {showModePicker && (
+        <Dropdown
+          placement="bottom-end"
+          onVisibleChange={(visible) => {
+            setIsMenuOpen(visible);
+            if (visible) {
+              dashboard.trackModePickerOpened();
+            }
+          }}
+          overlay={menu}
         >
-          {current.label}
-        </ToolbarButton>
-      </Dropdown>
+          <ToolbarButton
+            variant="canvas"
+            icon={current.icon}
+            isOpen={isMenuOpen}
+            aria-label={t('dashboard.modes.current', 'Dashboard mode: {{mode}}', { mode: current.label })}
+            aria-haspopup="menu"
+            data-testid={selectors.components.NavToolbar.editDashboard.modePickerButton}
+            disabled={editBlockedOnMobile}
+          >
+            {current.label}
+          </ToolbarButton>
+        </Dropdown>
+      )}
       {composer && (inComposer || !isMobileEditDeprecated) && (
         <Tooltip
           placement="bottom"
