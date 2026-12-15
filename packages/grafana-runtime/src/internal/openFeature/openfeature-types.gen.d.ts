@@ -171,6 +171,7 @@ declare module "@openfeature/core" {
     | "assistant.fullscreenWorkspace"
     | "assistant.dashboard.artifacts"
     | "table.refresh"
+    | "grafana.deprecationsV14"
     | "table.inspectDataTableNG"
     | "dataviz.experimentalColorSchemes"
     | "dataviz.tabularNums"
