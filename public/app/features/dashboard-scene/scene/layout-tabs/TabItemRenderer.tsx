@@ -17,6 +17,7 @@ import { isRepeatCloneOrChildOf } from '../../utils/clone';
 import { getDashboardSceneFor, interpolateSectionTitle, useDashboardState } from '../../utils/utils';
 import { DashboardControlsExtensionPoint } from '../DashboardControlsExtensionPoint';
 import { SectionControlsRow } from '../SectionAnnotationControls';
+import { isComposerMode } from '../dashboardModes';
 import { SectionEditActionsWrapper } from '../edit-actions-popover/SectionEditActions';
 import { LayoutModeIndicator } from '../layouts-shared/LayoutModeIndicator';
 import { mapIdToGridLayoutType } from '../layouts-shared/utils';
@@ -47,6 +48,7 @@ export function TabItemRenderer({ model }: SceneComponentProps<TabItem>) {
   const soloPanelContext = useSoloPanelContext();
 
   const isDraggable = !isClone && canArrangeLayout(dashboardState);
+  const showMoveCursor = isDraggable && isComposerMode(dashboardState);
   const { Draggable } = useDragAndDrop(isDraggable);
   const showLayoutIndicator = isEditing && isActive;
   const layoutMode = mapIdToGridLayoutType(layout.descriptor.id);
@@ -92,14 +94,16 @@ export function TabItemRenderer({ model }: SceneComponentProps<TabItem>) {
               dragProvided.innerRef(ref);
               model.containerRef.current = ref;
             }}
-            className={cx(dragSnapshot.isDragging && styles.dragging)}
+            className={cx(dragSnapshot.isDragging && styles.moveCursor)}
             {...dragProvided.draggableProps}
             {...dragProvided.dragHandleProps}
             style={getDraggableStyle(dragProvided.draggableProps.style, dragSnapshot)}
           >
             <Tab
               truncate
+              style={showMoveCursor ? { cursor: 'inherit' } : undefined}
               className={cx(
+                showMoveCursor && styles.moveCursor,
                 isConditionallyHidden && styles.hidden,
                 // !isParentDropTarget prevents highlighting tabs during drag (we use a placeholder instead)
                 isSelectable &&
@@ -218,7 +222,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
       outlineOffset: '-2px',
     },
   }),
-  dragging: css({
+  moveCursor: css({
     cursor: 'move',
   }),
   hidden: css({
