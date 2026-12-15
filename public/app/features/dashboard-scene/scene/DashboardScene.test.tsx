@@ -2467,6 +2467,7 @@ describe('DashboardScene', () => {
           panelId: 1,
           panelName: 'Panel A',
           panelPluginId: 'table',
+          partialResults: true,
         });
       });
 
@@ -2484,6 +2485,7 @@ describe('DashboardScene', () => {
           panelId: 1,
           panelName: 'Panel A',
           panelPluginId: 'table',
+          partialResults: true,
         });
       });
     });
