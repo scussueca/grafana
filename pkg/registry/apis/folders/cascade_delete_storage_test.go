@@ -471,6 +471,8 @@ type fakeFolderStorage struct {
 	stamped  []string
 	updates  int
 	getErr   map[string]error
+	// userGetErr fails reads by name for callers other than the service identity, as an access check would.
+	userGetErr map[string]error
 	// deleteCalls lists every Delete call, whether or not it found the folder.
 	deleteCalls []string
 	// finalizersChangedOnUpdate lists folders whose finalizers an update changed.
@@ -482,7 +484,9 @@ type fakeFolderStorage struct {
 	// beforeUpdate runs at the start of Update, to simulate a concurrent change.
 	beforeUpdate func(name string)
 	// beforeDelete runs at the start of Delete, to simulate a concurrent change.
-	beforeDelete  func()
+	beforeDelete func()
+	// beforeGet runs at the start of Get, to count reads.
+	beforeGet     func(name string)
 	deleteOptions *metav1.DeleteOptions
 	// pageSize, when set, makes List page by name.
 	pageSize  int
@@ -707,7 +711,13 @@ func TestPendingDeleteOptionalInterfaces(t *testing.T) {
 	}
 }
 
-func (f *fakeFolderStorage) Get(_ context.Context, name string, _ *metav1.GetOptions) (runtime.Object, error) {
+func (f *fakeFolderStorage) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runtime.Object, error) {
+	if f.beforeGet != nil {
+		f.beforeGet(name)
+	}
+	if err := f.userGetErr[name]; err != nil && !identity.IsServiceIdentity(ctx) {
+		return nil, err
+	}
 	if err := f.getErr[name]; err != nil {
 		return nil, err
 	}
@@ -1475,6 +1485,50 @@ func TestCascadeDelete_DashboardDeleteErrorPropagates(t *testing.T) {
 	require.Empty(t, store.deleted, "folder must not be deleted when a dashboard delete fails")
 }
 
+func TestCascadeDelete_FailedWalkRemovesTheTerminatingLabel(t *testing.T) {
+	// A stamp left behind would block every write under the folders, as if they were still being deleted.
+	setKubernetesFolderCascadeDeleteToggle(t, true)
+
+	store := &fakeFolderStorage{existing: map[string]*foldersv1.Folder{"root": newFolder("root"), "child": newFolder("child")}}
+	searcher := &fakeCascadeSearcher{
+		childrenByParent:   map[string][]string{"root": {"child"}},
+		dashboardsByFolder: map[string][]string{"child": {"dash-1"}},
+	}
+	s, dyn := newDashboardCascade(store, searcher, unstructuredDashboard("default", "dash-1"))
+	dyn.PrependReactor("delete", "dashboards", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("delete failed")
+	})
+
+	_, _, err := s.Delete(ctxWithNamespace(), "root", nil, forceDelete())
+	require.Error(t, err)
+	require.ElementsMatch(t, []string{"root", "child"}, store.stamped, "both folders were stamped before the failure")
+	for _, name := range []string{"root", "child"} {
+		require.NotContains(t, store.existing[name].Labels, utils.LabelKeyFolderTerminating, name)
+	}
+}
+
+func TestCascadeDelete_FailedWalkLeavesAnotherWalksLabel(t *testing.T) {
+	// Two sync deletes of one folder share its label: one that fails must not end the other's protection.
+	setKubernetesFolderCascadeDeleteToggle(t, true)
+
+	root := newFolder("root")
+	root.Labels = map[string]string{utils.LabelKeyFolderTerminating: utils.LabelValueFolderTerminating}
+	store := &fakeFolderStorage{existing: map[string]*foldersv1.Folder{"root": root, "child": newFolder("child")}}
+	searcher := &fakeCascadeSearcher{
+		childrenByParent:   map[string][]string{"root": {"child"}},
+		dashboardsByFolder: map[string][]string{"child": {"dash-1"}},
+	}
+	s, dyn := newDashboardCascade(store, searcher, unstructuredDashboard("default", "dash-1"))
+	dyn.PrependReactor("delete", "dashboards", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("delete failed")
+	})
+
+	_, _, err := s.Delete(ctxWithNamespace(), "root", nil, forceDelete())
+	require.Error(t, err)
+	require.Equal(t, utils.LabelValueFolderTerminating, store.existing["root"].Labels[utils.LabelKeyFolderTerminating], "another walk stamped root")
+	require.NotContains(t, store.existing["child"].Labels, utils.LabelKeyFolderTerminating, "this walk stamped child")
+}
+
 func TestCascadeDelete_ContentSearchErrorAborts(t *testing.T) {
 	unavailable := &resourcepb.ErrorResult{
 		Code:    http.StatusServiceUnavailable,
@@ -1758,6 +1812,66 @@ func TestCascadeDelete_RejectsCollectionDeleteOfFinalizerFolders(t *testing.T) {
 		_, err := deleter(t, store).DeleteCollection(ctxWithNamespace(), nil, &metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}}, nil)
 		require.True(t, apierrors.IsBadRequest(err), "got %v", err)
 		require.False(t, store.deletedCollection)
+	})
+
+	terminatingParent := func() *foldersv1.Folder {
+		parent := newFolder("parent")
+		parent.Labels = map[string]string{utils.LabelKeyFolderTerminating: utils.LabelValueFolderTerminating}
+		return parent
+	}
+	childOf := func(name, parent string) *foldersv1.Folder {
+		f := newFolder(name)
+		f.Annotations = map[string]string{utils.AnnoKeyFolder: parent}
+		return f
+	}
+
+	t.Run("a selection with a folder under a terminating folder is rejected before anything is deleted", func(t *testing.T) {
+		store := newStore(newFolder("a"), terminatingParent(), childOf("child", "parent"))
+		_, err := deleter(t, store).DeleteCollection(ctxWithNamespace(), nil, &metav1.DeleteOptions{}, nil)
+		require.True(t, apierrors.IsConflict(err), "got %v", err)
+		require.ErrorContains(t, err, `folder "parent" is being deleted`)
+		require.False(t, store.deletedCollection, "underlying collection delete must not run")
+	})
+
+	t.Run("a folder created under a terminating folder after the listing is rejected when it is about to be deleted", func(t *testing.T) {
+		store := newStore(terminatingParent())
+		_, err := deleter(t, store).DeleteCollection(ctxWithNamespace(), nil, &metav1.DeleteOptions{}, nil)
+		require.NoError(t, err)
+		require.NotNil(t, store.collectionValidation)
+
+		err = store.collectionValidation(ctxWithNamespace(), childOf("late", "parent"))
+		require.True(t, apierrors.IsConflict(err), "got %v", err)
+	})
+
+	t.Run("a walk that a backend error stopped rejects the delete as retryable", func(t *testing.T) {
+		store := newStore(newFolder("grand"), childOf("parent", "grand"), childOf("child", "parent"))
+		store.getErr = map[string]error{"grand": errors.New("storage unavailable")}
+		_, err := deleter(t, store).DeleteCollection(ctxWithNamespace(), nil, &metav1.DeleteOptions{}, nil)
+		require.True(t, apierrors.IsServiceUnavailable(err), "got %v", err)
+		require.False(t, store.deletedCollection)
+	})
+
+	t.Run("the delete backstop sees a delete that started after the preflight", func(t *testing.T) {
+		store := newStore(newFolder("parent"), childOf("child", "parent"))
+		_, err := deleter(t, store).DeleteCollection(ctxWithNamespace(), nil, &metav1.DeleteOptions{}, nil)
+		require.NoError(t, err)
+
+		store.existing["parent"].Labels = map[string]string{utils.LabelKeyFolderTerminating: utils.LabelValueFolderTerminating}
+		err = store.collectionValidation(ctxWithNamespace(), store.existing["child"])
+		require.True(t, apierrors.IsConflict(err), "got %v", err)
+	})
+
+	t.Run("siblings share one read of their parent", func(t *testing.T) {
+		store := newStore(newFolder("parent"), childOf("one", "parent"), childOf("two", "parent"), childOf("three", "parent"))
+		gets := 0
+		store.beforeGet = func(name string) {
+			if name == "parent" {
+				gets++
+			}
+		}
+		_, err := deleter(t, store).DeleteCollection(ctxWithNamespace(), nil, &metav1.DeleteOptions{}, nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, gets, "the preflight reads a shared parent once")
 	})
 
 	t.Run("a finalizer folder on a later page is found", func(t *testing.T) {
@@ -2174,17 +2288,16 @@ func TestCascadeDelete_FinalizerFolderChecksContentsAccess(t *testing.T) {
 		require.Equal(t, "2", *store.deleteOptions.Preconditions.ResourceVersion)
 	})
 
-	t.Run("a user deleting a subfolder of a terminating folder is still checked", func(t *testing.T) {
-		// Only a service is exempt: the subfolder of a cascade in progress is no shortcut for a user.
+	t.Run("a user deleting a subfolder of a terminating folder is rejected", func(t *testing.T) {
+		// Only a service is exempt: the subfolder of a cascade in progress belongs to that cascade.
 		setCascadeToggles(t, false, true)
 		store := subfolderOf(true)
 		access := &recordingAccessClient{allow: func(authlib.CheckRequest, string) bool { return false }}
 		s := &cascadeDeleteStorage{Storage: store, accessClient: access}
 
 		_, _, err := s.Delete(ctxWithNamespace(), "child", nil, forceDelete())
-		require.True(t, apierrors.IsForbidden(err), "got %v", err)
+		require.True(t, apierrors.IsConflict(err), "got %v", err)
 		require.Empty(t, store.deleted)
-		require.NotEmpty(t, access.checks)
 	})
 
 	// requesterCtx is the user recorded as the requester of the parent's cascade, deleting through OBO.
@@ -2278,7 +2391,7 @@ func TestCascadeDelete_FinalizerFolderChecksContentsAccess(t *testing.T) {
 		// A grant scoped to the folder being deleted says nothing about its parent.
 		setCascadeToggles(t, false, true)
 		store := subfolderOf(false)
-		store.getErr = map[string]error{"parent": apierrors.NewForbidden(foldersv1.FolderResourceInfo.GroupResource(), "parent", errors.New("denied"))}
+		store.userGetErr = map[string]error{"parent": apierrors.NewForbidden(foldersv1.FolderResourceInfo.GroupResource(), "parent", errors.New("denied"))}
 		access := &recordingAccessClient{}
 		s := &cascadeDeleteStorage{Storage: store, accessClient: access}
 
@@ -2298,9 +2411,24 @@ func TestCascadeDelete_FinalizerFolderChecksContentsAccess(t *testing.T) {
 			s := &cascadeDeleteStorage{Storage: store, accessClient: access}
 
 			_, _, err := s.Delete(requesterCtx(), "child", nil, forceDelete())
-			require.True(t, apierrors.IsForbidden(err), "recorded %v: got %v", recorded, err)
+			require.True(t, apierrors.IsConflict(err), "recorded %v: got %v", recorded, err)
 			require.Empty(t, store.deleted)
 		}
+	})
+
+	t.Run("a user is still checked when the parent cannot be read", func(t *testing.T) {
+		// The terminating check lets the delete through when it cannot read the parent, so the
+		// contents check must still run after it.
+		setCascadeToggles(t, false, true)
+		store := subfolderOf(true)
+		delete(store.existing, "parent")
+		access := &recordingAccessClient{allow: func(authlib.CheckRequest, string) bool { return false }}
+		s := &cascadeDeleteStorage{Storage: store, accessClient: access}
+
+		_, _, err := s.Delete(ctxWithNamespace(), "child", nil, forceDelete())
+		require.True(t, apierrors.IsForbidden(err), "got %v", err)
+		require.Empty(t, store.deleted)
+		require.NotEmpty(t, access.checks)
 	})
 
 	t.Run("the requester is not exempt when the parent is not terminating", func(t *testing.T) {
@@ -2392,6 +2520,84 @@ func (c *recordingAccessClient) BatchCheck(context.Context, authlib.AuthInfo, au
 
 func (c *recordingAccessClient) Compile(context.Context, authlib.AuthInfo, authlib.ListRequest) (authlib.ItemChecker, authlib.Zookie, error) {
 	return func(string, string) bool { return false }, authlib.NoopZookie{}, nil
+}
+
+func TestCascadeDelete_RejectsDeleteUnderTerminatingAncestor(t *testing.T) {
+	// grand (top) <- parent <- child; each case deletes child.
+	tree := func() *fakeFolderStorage {
+		grand := newFolder("grand")
+		parent := newFolder("parent")
+		parent.Annotations = map[string]string{utils.AnnoKeyFolder: "grand"}
+		child := newFolder("child")
+		child.Annotations = map[string]string{utils.AnnoKeyFolder: "parent"}
+		return &fakeFolderStorage{existing: map[string]*foldersv1.Folder{"grand": grand, "parent": parent, "child": child}}
+	}
+	finalizing := func(f *foldersv1.Folder) {
+		now := metav1.Now()
+		f.DeletionTimestamp = &now
+		f.Finalizers = []string{foldersv1.CascadeDeleteFinalizer}
+	}
+	requireTerminating := func(t *testing.T, err error, store *fakeFolderStorage, want string) {
+		t.Helper()
+		require.True(t, apierrors.IsConflict(err), "want a conflict, got %v", err)
+		require.ErrorContains(t, err, want)
+		require.Empty(t, store.deleted)
+	}
+
+	t.Run("a grandparent with the terminating label rejects the delete", func(t *testing.T) {
+		setCascadeToggles(t, false, false)
+		store := tree()
+		store.existing["grand"].Labels = map[string]string{utils.LabelKeyFolderTerminating: utils.LabelValueFolderTerminating}
+		s := &cascadeDeleteStorage{Storage: store}
+
+		_, _, err := s.Delete(ctxWithNamespace(), "child", nil, &metav1.DeleteOptions{})
+		requireTerminating(t, err, store, `folder "parent" is inside a folder that is being deleted`)
+	})
+
+	t.Run("a terminating parent rejects a delete by someone other than its cascade", func(t *testing.T) {
+		setCascadeToggles(t, false, true)
+		store := tree()
+		finalizing(store.existing["parent"])
+		s := &cascadeDeleteStorage{Storage: store}
+
+		_, _, err := s.Delete(ctxWithNamespace(), "child", nil, forceDelete())
+		requireTerminating(t, err, store, `folder "parent" is being deleted`)
+	})
+
+	t.Run("the cascade controller's subfolder delete is still allowed", func(t *testing.T) {
+		setCascadeToggles(t, false, true)
+		store := tree()
+		finalizing(store.existing["parent"])
+		store.existing["child"].Finalizers = []string{foldersv1.CascadeDeleteFinalizer}
+		s := &cascadeDeleteStorage{Storage: store}
+		serviceCtx := identity.WithRequester(apirequest.WithNamespace(t.Context(), "default"),
+			&identity.StaticRequester{Type: authlib.TypeAccessPolicy, UserUID: "access-policy:grafana", Namespace: "default"})
+
+		_, _, err := s.Delete(serviceCtx, "child", nil, forceDelete())
+		require.NoError(t, err)
+		require.Equal(t, []string{"child"}, store.deleted)
+	})
+
+	t.Run("a backend error reading a folder above rejects the delete as retryable", func(t *testing.T) {
+		setCascadeToggles(t, false, false)
+		store := tree()
+		store.getErr = map[string]error{"grand": errors.New("storage unavailable")}
+		s := &cascadeDeleteStorage{Storage: store}
+
+		_, _, err := s.Delete(ctxWithNamespace(), "child", nil, &metav1.DeleteOptions{})
+		require.True(t, apierrors.IsServiceUnavailable(err), "got %v", err)
+		require.Empty(t, store.deleted)
+	})
+
+	t.Run("a delete with no terminating ancestor proceeds", func(t *testing.T) {
+		setCascadeToggles(t, false, false)
+		store := tree()
+		s := &cascadeDeleteStorage{Storage: store}
+
+		_, _, err := s.Delete(ctxWithNamespace(), "child", nil, &metav1.DeleteOptions{})
+		require.NoError(t, err)
+		require.Equal(t, []string{"child"}, store.deleted)
+	})
 }
 
 func TestCheckFolderContentsAccess(t *testing.T) {

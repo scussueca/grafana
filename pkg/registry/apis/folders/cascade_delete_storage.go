@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -79,7 +81,7 @@ func newCascadeDeleteStorage(store grafanarest.Storage, searcher resourcepb.Reso
 			*cascadeDeleteStorage
 			rest.Watcher
 			rest.CollectionDeleter
-		}{base, watcher, cascadeCollectionDeleter{lister: store, inner: collectionDeleter}}
+		}{base, watcher, cascadeCollectionDeleter{lister: store, inner: collectionDeleter, newAncestorCheck: base.newCollectionAncestorCheck}}
 	}
 	return base
 }
@@ -90,6 +92,10 @@ func newCascadeDeleteStorage(store grafanarest.Storage, searcher resourcepb.Reso
 type cascadeCollectionDeleter struct {
 	lister rest.Lister
 	inner  rest.CollectionDeleter
+	// newAncestorCheck returns a check that rejects deleting a folder under one being deleted, for the
+	// folders of one request; nil checks nothing. With rememberAllowed, an answer that allows the delete is
+	// reused for siblings too, not only one that rejects it.
+	newAncestorCheck func(rememberAllowed bool) func(ctx context.Context, f *foldersv1.Folder) error
 }
 
 func (c cascadeCollectionDeleter) DeleteCollection(ctx context.Context, deleteValidation rest.ValidateObjectFunc, options *metav1.DeleteOptions, listOptions *metainternalversion.ListOptions) (runtime.Object, error) {
@@ -105,16 +111,28 @@ func (c cascadeCollectionDeleter) DeleteCollection(ctx context.Context, deleteVa
 	if listOptions != nil && listOptions.Limit <= 0 && (listOptions.ResourceVersion != "" || listOptions.ResourceVersionMatch != "") {
 		return nil, apierrors.NewBadRequest("resourceVersion and resourceVersionMatch are only supported for folder collection deletes with a positive limit")
 	}
+	// A selection's folders often share parents, so the preflight reuses each parent's answer. The
+	// backstop below reuses only rejections, so a delete that starts after the preflight is still seen.
+	preflightAncestors := func(context.Context, *foldersv1.Folder) error { return nil }
+	checkAncestors := preflightAncestors
+	if c.newAncestorCheck != nil {
+		preflightAncestors, checkAncestors = c.newAncestorCheck(true), c.newAncestorCheck(false)
+	}
 	// Reject up front so a refused request deletes nothing.
-	if name, err := c.firstFinalizerFolder(ctx, listOptions); err != nil {
+	if name, err := c.firstFinalizerFolder(ctx, listOptions, preflightAncestors); err != nil {
 		return nil, err
 	} else if name != "" {
 		return nil, errCollectionDeleteFinalizerFolder(name)
 	}
 	// Best-effort backstop for a folder created after the listing; others may already be deleted.
 	return c.inner.DeleteCollection(ctx, func(ctx context.Context, obj runtime.Object) error {
-		if f, ok := obj.(*foldersv1.Folder); ok && hasCascadeDeleteFinalizer(f) {
-			return errCollectionDeleteFinalizerFolder(f.Name)
+		if f, ok := obj.(*foldersv1.Folder); ok {
+			if hasCascadeDeleteFinalizer(f) {
+				return errCollectionDeleteFinalizerFolder(f.Name)
+			}
+			if err := checkAncestors(ctx, f); err != nil {
+				return err
+			}
 		}
 		if deleteValidation != nil {
 			return deleteValidation(ctx, obj)
@@ -133,8 +151,9 @@ func errCollectionDeleteFinalizerFolder(name string) error {
 const deleteCollectionPageSize = 10000
 
 // firstFinalizerFolder returns the first selected folder with the cascade finalizer, paging like the
-// registry (one page when the caller sets a limit).
-func (c cascadeCollectionDeleter) firstFinalizerFolder(ctx context.Context, listOptions *metainternalversion.ListOptions) (string, error) {
+// registry (one page when the caller sets a limit). It also returns checkAncestors' error for the first
+// selected folder under a folder being deleted.
+func (c cascadeCollectionDeleter) firstFinalizerFolder(ctx context.Context, listOptions *metainternalversion.ListOptions, checkAncestors func(context.Context, *foldersv1.Folder) error) (string, error) {
 	listOpts := &metainternalversion.ListOptions{}
 	if listOptions != nil {
 		listOpts = listOptions.DeepCopy()
@@ -153,8 +172,15 @@ func (c cascadeCollectionDeleter) firstFinalizerFolder(ctx context.Context, list
 			return "", err
 		}
 		for _, item := range items {
-			if f, ok := item.(*foldersv1.Folder); ok && hasCascadeDeleteFinalizer(f) {
+			f, ok := item.(*foldersv1.Folder)
+			if !ok {
+				continue
+			}
+			if hasCascadeDeleteFinalizer(f) {
 				return f.Name, nil
+			}
+			if err := checkAncestors(ctx, f); err != nil {
+				return "", err
 			}
 		}
 		accessor, err := meta.ListAccessor(list)
@@ -199,6 +225,11 @@ func (s *cascadeDeleteStorage) Delete(ctx context.Context, name string, deleteVa
 	isCascadeSubfolder, err := s.isCascadeSubfolderDelete(ctx, user, parentUID)
 	if err != nil {
 		return nil, false, err
+	}
+	if !isCascadeSubfolder {
+		if err := s.checkNoTerminatingAncestor(ctx, ns, name, parentUID); err != nil {
+			return nil, false, err
+		}
 	}
 	// The controller's subfolder deletes stay async whatever the flag says, so a cascade already handed
 	// over still finishes after the flag is turned off.
@@ -298,7 +329,7 @@ func checkDeletePreconditions(obj runtime.Object, options *metav1.DeleteOptions)
 // requested param marks whether we are deleting the requested folder or not. We suppress
 // NotFound errors for children, since they might be already deleted or a stale search-index entry,
 // but we keep the error for the user-requested folder.
-func (s *cascadeDeleteStorage) cascadeDelete(ctx context.Context, user identity.Requester, orgID int64, namespace, parentUID, name string, options *metav1.DeleteOptions, requested bool) (runtime.Object, bool, error) {
+func (s *cascadeDeleteStorage) cascadeDelete(ctx context.Context, user identity.Requester, orgID int64, namespace, parentUID, name string, options *metav1.DeleteOptions, requested bool) (_ runtime.Object, _ bool, err error) {
 	// user must not be ctx's wildcard-permissioned enumeration identity; checked before markTerminating so a rejection doesn't stamp the folder as mid-deletion.
 	enumUser, err := identity.GetRequester(ctx)
 	if err != nil {
@@ -345,12 +376,15 @@ func (s *cascadeDeleteStorage) cascadeDelete(ctx context.Context, user identity.
 		}
 	}
 
-	if err := s.markTerminating(ctx, name, deleteOptions); err != nil {
-		if s.walkedGone(ctx, walked, err, requested) {
+	stamped, markErr := s.markTerminating(ctx, name, deleteOptions)
+	if markErr != nil {
+		if s.walkedGone(ctx, walked, markErr, requested) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, markErr
 	}
+	// The stamp now blocks every write under the folder, so a walk that fails must not leave it behind.
+	defer s.unmarkTerminatingOnFailure(ctx, walked, stamped, deleteOptions, &err)
 
 	// The stamp changes resourceVersion itself; retain the UID pin, but do not
 	// apply the caller's pre-stamp version to the final delete.
@@ -762,6 +796,100 @@ func (s *cascadeDeleteStorage) isCascadeSubfolderDelete(ctx context.Context, use
 	return asService || isRecordedRequester(parent, caller), nil
 }
 
+// newCollectionAncestorCheck returns checkNoTerminatingAncestor for the folders of one collection
+// delete, safe for the registry's concurrent item validation. It reuses a parent's answer for its
+// siblings: always when it rejects the delete, and also when it allows it if rememberAllowed is set. A
+// walk that could not finish is never reused, so a failed read is retried for the next sibling.
+func (s *cascadeDeleteStorage) newCollectionAncestorCheck(rememberAllowed bool) func(ctx context.Context, f *foldersv1.Folder) error {
+	var mu sync.Mutex
+	known := map[string]string{}
+	return func(ctx context.Context, f *foldersv1.Folder) error {
+		parentUID := f.GetAnnotations()[utils.AnnoKeyFolder]
+		if folder.IsRootFolderUID(parentUID) {
+			return nil
+		}
+		mu.Lock()
+		terminating, ok := known[parentUID]
+		mu.Unlock()
+		if !ok {
+			ns, err := request.NamespaceInfoFrom(ctx, true)
+			if err != nil {
+				return err
+			}
+			var walkErr error
+			terminating, walkErr = s.terminatingAncestor(ctx, ns, f.Name, parentUID)
+			if terminating == "" {
+				if err := foldersv1.TerminatingCheckError(walkErr); err != nil {
+					return err
+				}
+			}
+			if walkErr == nil && (terminating != "" || rememberAllowed) {
+				mu.Lock()
+				// A concurrent walk may have found a folder being deleted; never replace that with an allow.
+				if known[parentUID] == "" {
+					known[parentUID] = terminating
+				}
+				mu.Unlock()
+			}
+		}
+		return terminatingAncestorError(f.Name, parentUID, terminating)
+	}
+}
+
+// checkNoTerminatingAncestor rejects deleting a folder under a folder that is being cascade-deleted, as
+// the cascade owns that subtree.
+func (s *cascadeDeleteStorage) checkNoTerminatingAncestor(ctx context.Context, ns authlib.NamespaceInfo, name, parentUID string) error {
+	if folder.IsRootFolderUID(parentUID) {
+		return nil
+	}
+	terminating, err := s.terminatingAncestor(ctx, ns, name, parentUID)
+	if terminating == "" {
+		return foldersv1.TerminatingCheckError(err)
+	}
+	return terminatingAncestorError(name, parentUID, terminating)
+}
+
+func terminatingAncestorError(name, parentUID, terminating string) error {
+	if terminating == "" {
+		return nil
+	}
+	return foldersv1.NewTerminatingError(foldersv1.FolderResourceInfo.GroupResource(), name, parentUID, terminating != parentUID)
+}
+
+// terminatingAncestor returns the folder being deleted among parentUID and the folders above it, or ""
+// if there is none. They are read as the service identity so hidden ones still count. A walk that
+// cannot finish returns "" with the error; foldersv1.TerminatingCheckError decides what it means.
+func (s *cascadeDeleteStorage) terminatingAncestor(ctx context.Context, ns authlib.NamespaceInfo, name, parentUID string) (string, error) {
+	serviceCtx := identity.WithServiceIdentityContext(ctx, ns.OrgID, func(id *identity.StaticRequester) {
+		id.Namespace = ns.Value
+	})
+	read := func(ctx context.Context, uid string) (utils.GrafanaMetaAccessor, error) {
+		obj, err := s.Get(ctx, uid, &metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return utils.MetaAccessor(obj)
+	}
+	parent, err := read(serviceCtx, parentUID)
+	if err == nil {
+		var terminating string
+		terminating, _, err = foldersv1.FindTerminating(serviceCtx, parent, read)
+		if terminating != "" {
+			return terminating, nil
+		}
+	}
+	if err != nil {
+		logger := logging.FromContext(ctx).With("folder", name, "parent", parentUID, "error", err)
+		if foldersv1.TerminatingCheckError(err) == nil {
+			// A parent that is gone is expected here, so it is not worth a warning.
+			logger.Debug("Stopped checking the folders above early")
+		} else {
+			logger.Warn("Could not check whether a folder above is being deleted")
+		}
+	}
+	return "", err
+}
+
 func isRecordedRequester(f *foldersv1.Folder, caller *foldersv1.FolderCascadeDeleteRequester) bool {
 	if caller == nil || caller.Identifier == "" || f.Status.CascadeDelete == nil || f.Status.CascadeDelete.Requester == nil {
 		return false
@@ -851,7 +979,12 @@ func (s *cascadeDeleteStorage) checkFolderDeleteAccess(ctx context.Context, user
 // markTerminating stamps the terminating label on the folder so the in-progress subtree deletion is
 // observable before its leaves are removed. It honors the delete dry-run so a dry-run folder delete
 // does not actually mutate folders.
-func (s *cascadeDeleteStorage) markTerminating(ctx context.Context, name string, options *metav1.DeleteOptions) error {
+//
+// It reports whether this call added the label: a folder another walk already stamped keeps that walk's
+// label, which only that walk may remove. The update re-reads the stored folder on a conflict, so the
+// answer is decided atomically with the write.
+func (s *cascadeDeleteStorage) markTerminating(ctx context.Context, name string, options *metav1.DeleteOptions) (bool, error) {
+	stamped := false
 	objInfo := rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, newObj, oldObj runtime.Object) (runtime.Object, error) {
 		// Updates may retry against a replacement; check the current stored object
 		// on every attempt before stamping or allowing any cascade work.
@@ -872,6 +1005,7 @@ func (s *cascadeDeleteStorage) markTerminating(ctx context.Context, name string,
 		if labels == nil {
 			labels = map[string]string{}
 		}
+		stamped = labels[utils.LabelKeyFolderTerminating] != utils.LabelValueFolderTerminating
 		labels[utils.LabelKeyFolderTerminating] = utils.LabelValueFolderTerminating
 		meta.SetLabels(labels)
 		return obj, nil
@@ -882,8 +1016,44 @@ func (s *cascadeDeleteStorage) markTerminating(ctx context.Context, name string,
 		updateOpts.DryRun = options.DryRun
 	}
 	_, _, err := s.Update(ctx, name, objInfo, nil, nil, false, updateOpts)
-	return err
+	return stamped, err
 }
+
+// unmarkTerminatingOnFailure removes the terminating label markTerminating stamped on walked when the
+// walk failed, best effort. It runs after the request may have been cancelled, so it gets its own
+// deadline, and it leaves alone a folder that replaced walked under the same name. A dry run stamped
+// nothing, and a walk only removes a label it added itself (stamped), never another walk's.
+func (s *cascadeDeleteStorage) unmarkTerminatingOnFailure(ctx context.Context, walked *foldersv1.Folder, stamped bool, options *metav1.DeleteOptions, walkErr *error) {
+	if !stamped || *walkErr == nil || dryrun.IsDryRun(options.DryRun) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	objInfo := rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, newObj, oldObj runtime.Object) (runtime.Object, error) {
+		meta, err := utils.MetaAccessor(oldObj)
+		if err != nil {
+			return nil, err
+		}
+		if meta.GetUID() != walked.GetUID() {
+			return nil, errFolderReplaced
+		}
+		obj := oldObj.DeepCopyObject()
+		meta, err = utils.MetaAccessor(obj)
+		if err != nil {
+			return nil, err
+		}
+		labels := meta.GetLabels()
+		delete(labels, utils.LabelKeyFolderTerminating)
+		meta.SetLabels(labels)
+		return obj, nil
+	})
+	_, _, err := s.Update(ctx, walked.Name, objInfo, nil, nil, false, &metav1.UpdateOptions{})
+	if err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errFolderReplaced) {
+		logging.FromContext(ctx).Warn("Could not remove the terminating label after a failed cascade delete", "folder", walked.Name, "error", err)
+	}
+}
+
+var errFolderReplaced = errors.New("folder was replaced")
 
 // childFolders returns the UIDs of all direct child folders of parentUID, paging through the search
 // results.
