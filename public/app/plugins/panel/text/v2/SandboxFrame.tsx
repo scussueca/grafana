@@ -2,6 +2,7 @@ import type { MermaidConfig } from 'mermaid';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { textUtil } from '@grafana/data';
+import { t } from '@grafana/i18n';
 
 import { loadSandboxMermaid, loadSandboxRuntime } from './loadSandboxRuntime';
 import {
@@ -22,6 +23,7 @@ import {
 } from './sandboxProtocol';
 
 export const WATCHDOG_TIMEOUT_MS = 15_000;
+const MIN_FRAME_HEIGHT = 1;
 
 type FullRenderCommand = Omit<RenderCommand, 'revision'> & { globalCss: string };
 
@@ -106,25 +108,37 @@ function FrameDocument(props: SandboxFrameProps & { onRecreate: () => void }) {
     }
   }, [onHeight, dimensions]);
 
+  // contentHeight measures element children only and can be zero for unwrapped text.
+  const showCapturePlaceholder =
+    sandboxState.status !== 'ready' &&
+    dimensions.height === MIN_FRAME_HEIGHT &&
+    typeof window.__grafanaImageRendererMessageChannel === 'function';
+
   return (
-    <iframe
-      ref={iframeRef}
-      title={title}
-      sandbox={
-        protectedFrame
-          ? 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation'
-          : undefined
-      }
-      referrerPolicy={protectedFrame ? 'no-referrer' : undefined}
-      data-text-content-height={dimensions.contentHeight || undefined}
-      style={{
-        width: '100%',
-        height: Math.max(dimensions.height, minHeight),
-        border: 0,
-        // Inline frames leave a baseline gap below, which overflows a container sized to the frame.
-        display: 'block',
-      }}
-    />
+    <>
+      {showCapturePlaceholder && (
+        <div>{t('textng.sandbox.capture-unavailable', 'Text panel content could not be rendered')}</div>
+      )}
+      <iframe
+        ref={iframeRef}
+        title={title}
+        sandbox={
+          protectedFrame
+            ? 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation'
+            : undefined
+        }
+        referrerPolicy={protectedFrame ? 'no-referrer' : undefined}
+        data-text-content-height={dimensions.contentHeight || undefined}
+        data-text-panel-render-state={sandboxState.status}
+        style={{
+          width: '100%',
+          height: Math.max(dimensions.height, minHeight),
+          border: 0,
+          // Inline frames leave a baseline gap below, which overflows a container sized to the frame.
+          display: 'block',
+        }}
+      />
+    </>
   );
 }
 
@@ -138,7 +152,7 @@ function useFrameRuntime({
 }: SandboxFrameProps & { onRecreate: () => void }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [sandboxState, setSandboxState] = useState<TextSandboxState>({ status: 'loading', resources: [] });
-  const [dimensions, setDimensions] = useState({ height: 1, contentHeight: 0 });
+  const [dimensions, setDimensions] = useState({ height: MIN_FRAME_HEIGHT, contentHeight: 0 });
   const [channel] = useState(randomId);
   // srcdoc inherits deployment CSP, so reuse Grafana's server nonce when one is present.
   const [nonce] = useState(() => document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce || randomId());
