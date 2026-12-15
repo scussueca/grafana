@@ -224,7 +224,9 @@ const healthCache = new Map<string, TtlCachedPromise<boolean>>();
  * health check owns its cutoff, which cancels the request.
  */
 export function isDatasourceHealthy(uid: string): Promise<boolean> {
-  // The multi-tenant homepage skips the health probe: the probe query (which has its own deadline) decides on its own.
+  // The legacy health endpoint requires a single-tenant Grafana pod.
+  // Skip the health probe until fe-allowed-types.health covers all
+  // homepage candidates. The data probe has its own deadline.
   if (getFeatureFlagClient().getBooleanValue(FlagKeys.GrafanaMultiTenantHomepage, false)) {
     return Promise.resolve(true);
   }
