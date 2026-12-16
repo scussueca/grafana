@@ -112,6 +112,8 @@ export function ComposerOverlay({
   const styles = useStyles2(getStyles);
   const overlayState = useSyncExternalStore(session.subscribe, session.getOverlayState);
   const { picking, pickMode, paused, capturing, working, annotations, tool, drag } = overlayState;
+  // In Pointer mode the document handles presses and supplies its own cursors, including drag and resize handles.
+  const interceptsPresses = picking || paused || capturing;
   /** A Select drag picks the elements it covers instead of drawing a region. */
   const dragSelectsElements = tool === 'select' && drag === 'elements';
   const rootRef = useRef<HTMLDivElement>(null);
@@ -652,9 +654,7 @@ export function ComposerOverlay({
   // Presses, clicks and drags on the document body are Composer's; pointer moves and the wheel pass through.
   // On the window in the capture phase, so nothing underneath sees a press it would start a drag from.
   useEffect(() => {
-    // With no pick pending (the plugin's Pointer tool) the body works as it does outside Composer: drag and drop,
-    // menus and links. A paused or capturing overlay still holds it, so a turn or a screenshot is not disturbed.
-    if (!picking && !paused && !capturing) {
+    if (!interceptsPresses) {
       return undefined;
     }
     /** A tab header keeps switching tabs, except while a capture renders the current one. */
@@ -945,6 +945,7 @@ export function ComposerOverlay({
     // `elementAt` and `followHint` read refs and session only; they are recreated every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    interceptsPresses,
     picking,
     pickMode,
     tool,
@@ -964,14 +965,13 @@ export function ComposerOverlay({
     boxFor,
   ]);
 
-  // The cursor says what a press does: a crosshair while Select is on, the arrow otherwise, since nothing in
-  // the document body responds to a click. Set on the container, so the dashboard controls keep theirs.
+  // Show the active tool's cursor on the dashboard content, leaving interactive controls alone.
   useEffect(() => {
     const container = rootRef.current?.parentElement;
-    if (!container) {
+    if (!container || !interceptsPresses) {
       return;
     }
-    const active = picking && !paused && !capturing;
+    const active = !paused && !capturing;
     const picker = tool === 'text' ? styles.cursorText : tool === 'remove' ? styles.cursorRemove : styles.cursorPicking;
     const classNames = [active ? picker : styles.cursorInert];
     if (active && pickMode === 'element' && tool !== 'text') {
@@ -980,7 +980,7 @@ export function ComposerOverlay({
     container.classList.add(...classNames);
     return () => container.classList.remove(...classNames);
   }, [
-    picking,
+    interceptsPresses,
     pickMode,
     tool,
     paused,
@@ -1780,18 +1780,18 @@ function getStyles(theme: GrafanaTheme2) {
       background: 'transparent',
       pointerEvents: 'none',
     }),
-    // On the container the overlay covers, outside the dashboard controls, which keep their own cursors.
+    // Panel headers set the drag cursor inline, so the tool must override it while it owns the press.
     cursorPicking: css({
-      [`& *:not(${OWN_CURSORS})`]: { cursor: 'crosshair' },
+      [`& *:not(${OWN_CURSORS})`]: { cursor: 'crosshair !important' },
     }),
     cursorInert: css({
-      [`& *:not(${OWN_CURSORS})`]: { cursor: 'default' },
+      [`& *:not(${OWN_CURSORS})`]: { cursor: 'default !important' },
     }),
     cursorText: css({
-      [`& *:not(${OWN_CURSORS})`]: { cursor: 'text', userSelect: 'text' },
+      [`& *:not(${OWN_CURSORS})`]: { cursor: 'text !important', userSelect: 'text' },
     }),
     cursorRemove: css({
-      [`& *:not(${OWN_CURSORS})`]: { cursor: 'pointer' },
+      [`& *:not(${OWN_CURSORS})`]: { cursor: 'pointer !important' },
     }),
     // With Select, variables and annotation layers in the controls are picked like panels.
     cursorPickingVariables: css({
