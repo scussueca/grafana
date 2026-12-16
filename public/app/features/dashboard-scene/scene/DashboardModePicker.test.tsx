@@ -30,7 +30,7 @@ import { transformSaveModelToScene } from '../serialization/transformSaveModelTo
 
 import { DashboardModePicker } from './DashboardModePicker';
 import { type DashboardScene } from './DashboardScene';
-import { getDashboardMode } from './dashboardModes';
+import { getDashboardMode, getPickerMode } from './dashboardModes';
 
 // The Assistant's sidebar: the plugin that may float.
 const sidebarPresentation = () => getEffectiveExtensionSidebarPresentation('grafana-assistant-app');
@@ -114,7 +114,7 @@ function renderPicker(configure?: (scene: DashboardScene) => void) {
       uid: 'picker-test',
       version: 1,
       schemaVersion: 39,
-      panels: [],
+      panels: [{ id: 1, type: 'text', title: 'Notes', gridPos: { x: 0, y: 0, w: 12, h: 8 } }],
       annotations: {
         list: [
           {
@@ -173,6 +173,40 @@ it('renders nothing when dashboard preview mode is off', () => {
 it('places Composer after the mode dropdown', () => {
   renderPicker();
   expect(screen.getByRole('button', { name: 'Dashboard mode: Viewing' }).nextElementSibling).toBe(composerItem());
+});
+
+it('when a panel is expanded, Composer opens and closes without leaving panel view', async () => {
+  const { scene, user } = renderPicker((dashboard) => dashboard.urlSync?.updateFromUrl({ viewPanel: 'panel-1' }));
+  assistant.mockImplementationOnce(({ uid }) => {
+    ComposerSession.enter(scene);
+    settleComposerEnterRequest(uid);
+  });
+
+  const button = screen.getByRole('button', { name: 'Composer' });
+  expect(screen.queryByRole('button', { name: /^Dashboard mode:/ })).not.toBeInTheDocument();
+  await user.click(button);
+  expect(button).toHaveAttribute('aria-pressed', 'true');
+  expect(scene.state.viewPanel).toBe('panel-1');
+
+  await user.click(button);
+  expect(getDashboardMode(scene.state)).toBe('view');
+  expect(scene.state.viewPanel).toBe('panel-1');
+});
+
+it('when a panel is expanded, switches Composer to Editing from the mode dropdown shown while Composer is on', async () => {
+  const { scene, user } = renderPicker((dashboard) => dashboard.urlSync?.updateFromUrl({ viewPanel: 'panel-1' }));
+  assistant.mockImplementationOnce(({ uid }) => {
+    ComposerSession.enter(scene);
+    settleComposerEnterRequest(uid);
+  });
+
+  await user.click(screen.getByRole('button', { name: 'Composer' }));
+  await user.click(screen.getByRole('button', { name: 'Dashboard mode: Viewing' }));
+  await user.click(screen.getByRole('menuitemradio', { name: /Editing/ }));
+
+  expect(getDashboardMode(scene.state)).toBe('composer');
+  expect(getPickerMode(scene.state)).toBe('edit');
+  expect(scene.state.viewPanel).toBe('panel-1');
 });
 
 it('no longer lists Composer in the mode menu', async () => {
